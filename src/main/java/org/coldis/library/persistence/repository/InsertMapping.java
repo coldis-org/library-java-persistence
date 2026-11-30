@@ -1,0 +1,216 @@
+package org.coldis.library.persistence.repository;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.hibernate.engine.spi.SessionFactoryImplementor;
+import org.hibernate.metamodel.mapping.BasicValuedModelPart;
+import org.hibernate.metamodel.mapping.ModelPart;
+import org.hibernate.metamodel.mapping.ModelPartContainer;
+import org.hibernate.persister.entity.EntityPersister;
+import org.hibernate.query.BindableType;
+import org.springframework.beans.PropertyAccessorFactory;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.metamodel.Attribute;
+import jakarta.persistence.metamodel.EntityType;
+import jakarta.persistence.metamodel.ManagedType;
+import jakarta.persistence.metamodel.SingularAttribute;
+
+/**
+ * How {@link PostgresJpaRepository#insertIfMissing(Object, Map)} writes an entity's id and given
+ * values. This is the one place that reads Hibernate's internal mapping model (persister and
+ * attribute mappings, for each attribute's bind type), so a Hibernate upgrade touches this class
+ * only; the repository builds and runs the statement.
+ *
+ * <p>Every path comes from the JPA metamodel: the id paths from the entity's id attribute(s), and
+ * each value path from an attribute name the caller gives, checked against the metamodel. Values
+ * are bound with the attribute's own Hibernate type, so its {@code AttributeConverter} applies.
+ */
+final class InsertMapping {
+
+	/**
+	 * A written attribute: its path in the insert and its Hibernate type.
+	 *
+	 * @param path Attribute path (embedded parts as {@code embedded.part}).
+	 * @param type Hibernate type of the attribute, converter included, used to bind its value.
+	 */
+	record InsertedAttribute(
+			String path,
+			BindableType<Object> type) {}
+
+	/**
+	 * A part of the id.
+	 *
+	 * @param attribute    The written attribute.
+	 * @param propertyName Name of the property of the id object holding the part's value, or
+	 *                         {@code null} when the id object is the value (a single basic id).
+	 */
+	record IdPart(
+			InsertedAttribute attribute,
+			String propertyName) {
+
+		/**
+		 * Reads the part's value from an id.
+		 *
+		 * @param  id Id.
+		 * @return    The part's value.
+		 */
+		Object readValue(
+				final Object id) {
+			return (this.propertyName == null ? id : PropertyAccessorFactory.forDirectFieldAccess(id).getPropertyValue(this.propertyName));
+		}
+
+	}
+
+	/** Entity name (for messages). */
+	private final String entityName;
+
+	/** JPA metamodel type of the entity. */
+	private final EntityType<?> entityType;
+
+	/** Hibernate persister of the entity. */
+	private final EntityPersister persister;
+
+	/** Id parts. */
+	private final List<IdPart> idParts;
+
+	/** Value attributes already resolved, by path. */
+	private final Map<String, InsertedAttribute> valueAttributes = new ConcurrentHashMap<>();
+
+	/**
+	 * Creates the mapping of an entity.
+	 *
+	 * @param entityManager Entity manager.
+	 * @param domainClass   Entity class.
+	 * @param entityName    Entity name.
+	 */
+	InsertMapping(final EntityManager entityManager, final Class<?> domainClass, final String entityName) {
+		this.entityName = entityName;
+		this.entityType = entityManager.getMetamodel().entity(domainClass);
+		this.persister = entityManager.getEntityManagerFactory().unwrap(SessionFactoryImplementor.class).getMappingMetamodel().getEntityDescriptor(domainClass);
+		this.idParts = List.copyOf(this.collectIdParts());
+	}
+
+	/**
+	 * Creates a written attribute from its Hibernate mapping.
+	 *
+	 * @param  path Attribute path.
+	 * @param  part Hibernate mapping of the attribute.
+	 * @return      The written attribute.
+	 */
+	@SuppressWarnings("unchecked")
+	private InsertedAttribute createInsertedAttribute(
+			final String path,
+			final ModelPart part) {
+		if (!((part instanceof final BasicValuedModelPart basicPart) && (basicPart.getJdbcMapping() instanceof BindableType))) {
+			throw new IllegalArgumentException("insertIfMissing can only write basic attributes: " + this.entityName + "." + path);
+		}
+		return new InsertedAttribute(path, (BindableType<Object>) ((BasicValuedModelPart) part).getJdbcMapping());
+	}
+
+	/**
+	 * Collects the id parts from the metamodel: a single basic id, the parts of an
+	 * {@code @EmbeddedId}, or the attributes of an {@code @IdClass}.
+	 *
+	 * @return The id parts.
+	 */
+	private List<IdPart> collectIdParts() {
+		final List<IdPart> parts = new ArrayList<>();
+		if (this.entityType.hasSingleIdAttribute()) {
+			final SingularAttribute<?, ?> idAttribute = this.entityType.getId(this.entityType.getIdType().getJavaType());
+			final ModelPart idPart = this.persister.findSubPart(idAttribute.getName(), null);
+			if (idAttribute.getPersistentAttributeType() == Attribute.PersistentAttributeType.EMBEDDED) {
+				for (final SingularAttribute<?, ?> partAttribute : ((ManagedType<?>) idAttribute.getType()).getSingularAttributes()) {
+					final String path = idAttribute.getName() + "." + partAttribute.getName();
+					parts.add(new IdPart(this.createInsertedAttribute(path, ((ModelPartContainer) idPart).findSubPart(partAttribute.getName(), null)),
+							partAttribute.getName()));
+				}
+			}
+			else {
+				parts.add(new IdPart(this.createInsertedAttribute(idAttribute.getName(), idPart), null));
+			}
+		}
+		else {
+			for (final SingularAttribute<?, ?> idClassAttribute : this.entityType.getIdClassAttributes()) {
+				parts.add(new IdPart(this.createInsertedAttribute(idClassAttribute.getName(), this.persister.findSubPart(idClassAttribute.getName(), null)),
+						idClassAttribute.getName()));
+			}
+		}
+		return parts;
+	}
+
+	/**
+	 * Gets the id parts.
+	 *
+	 * @return The id parts.
+	 */
+	List<IdPart> getIdParts() {
+		return this.idParts;
+	}
+
+	/**
+	 * Resolves a value attribute from its path, checking it against the metamodel: it must name an
+	 * existing basic attribute (embedded parts as dotted paths) that is not part of the id, not a
+	 * collection and not an association.
+	 *
+	 * @param  path Attribute path given by the caller.
+	 * @return      The written attribute.
+	 */
+	private InsertedAttribute resolveValueAttribute(
+			final String path) {
+		ManagedType<?> managedType = this.entityType;
+		ModelPartContainer mappedPart = this.persister;
+		ModelPart part = null;
+		boolean isIdPart = false;
+		final String[] segments = path.split("\\.", -1);
+		for (int index = 0; index < segments.length; index++) {
+			final String segment = segments[index];
+			final boolean isFirst = (index == 0);
+			final Attribute<?, ?> attribute = (managedType == null ? null
+					: managedType.getAttributes().stream().filter(candidate -> candidate.getName().equals(segment)).findFirst().orElse(null));
+			if (attribute == null) {
+				throw new IllegalArgumentException("insertIfMissing got an unknown attribute: " + this.entityName + "." + path);
+			}
+			if (attribute.isCollection()) {
+				throw new IllegalArgumentException("insertIfMissing can't write a collection attribute: " + this.entityName + "." + path);
+			}
+			if (attribute.isAssociation()) {
+				throw new IllegalArgumentException("insertIfMissing can't write an association attribute: " + this.entityName + "." + path);
+			}
+			isIdPart = isIdPart || ((attribute instanceof final SingularAttribute<?, ?> singularAttribute) && singularAttribute.isId())
+					|| (isFirst && this.idParts.stream().anyMatch(idPart -> idPart.attribute().path().equals(segment)));
+			part = mappedPart.findSubPart(segment, null);
+			final boolean isLast = (index == (segments.length - 1));
+			if (attribute.getPersistentAttributeType() == Attribute.PersistentAttributeType.EMBEDDED) {
+				if (isLast) {
+					throw new IllegalArgumentException(
+							"insertIfMissing writes embedded attributes part by part (as embedded.part): " + this.entityName + "." + path);
+				}
+				managedType = (ManagedType<?>) ((SingularAttribute<?, ?>) attribute).getType();
+				mappedPart = (ModelPartContainer) part;
+			}
+			else {
+				managedType = null;
+			}
+		}
+		if (isIdPart) {
+			throw new IllegalArgumentException("insertIfMissing takes the id as its own argument, not as a value: " + this.entityName + "." + path);
+		}
+		return this.createInsertedAttribute(path, part);
+	}
+
+	/**
+	 * Gets a value attribute from its path, resolved and checked once.
+	 *
+	 * @param  path Attribute path given by the caller.
+	 * @return      The written attribute.
+	 */
+	InsertedAttribute getValueAttribute(
+			final String path) {
+		return this.valueAttributes.computeIfAbsent(path, this::resolveValueAttribute);
+	}
+
+}

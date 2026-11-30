@@ -2,8 +2,18 @@ package org.coldis.library.persistence.repository;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.AbstractMap;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import org.coldis.library.helper.DateTimeHelper;
 import org.springframework.data.jpa.repository.support.JpaEntityInformation;
@@ -48,6 +58,18 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 
 	/** Entity type. */
 	private final Class<T> domainClass;
+
+	/**
+	 * Most rows one insert-if-missing statement writes. A power of two: statements are cut into
+	 * power-of-two row counts, so an entity uses few statement shapes in the query plan cache.
+	 */
+	private static final int MAX_INSERT_BATCH_ROWS = 512;
+
+	/** Most bind parameters the PostgreSQL JDBC driver accepts in one statement. */
+	private static final int MAX_BIND_PARAMETERS = 32767;
+
+	/** How insert-if-missing writes this entity's id and values (built lazily). */
+	private volatile InsertMapping insertMapping;
 
 	/**
 	 * Default constructor (matches the signature Spring Data uses to instantiate the base class).
@@ -221,6 +243,157 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 	private String validatedAttribute(
 			final String attribute) {
 		return this.entityManager.getMetamodel().entity(this.domainClass).getAttribute(attribute).getName();
+	}
+
+	/**
+	 * Gets how insert-if-missing writes this entity's id and values (see {@link InsertMapping}),
+	 * built once.
+	 *
+	 * @return The insert mapping.
+	 */
+	private InsertMapping getInsertMapping() {
+		if (this.insertMapping == null) {
+			this.insertMapping = new InsertMapping(this.entityManager, this.domainClass, this.entityInformation.getEntityName());
+		}
+		return this.insertMapping;
+	}
+
+	/**
+	 * Calculates the most rows one insert statement writes: the largest power of two within
+	 * {@link #MAX_INSERT_BATCH_ROWS} and within the JDBC limit on bind parameters per statement (each
+	 * row binds its id parts; the values are bound once per statement).
+	 *
+	 * @param  idPartCount Id parts bound per row.
+	 * @param  valueCount  Values bound once per statement.
+	 * @return             Rows per statement (a power of two, at least one).
+	 */
+	static int calculateInsertBatchSize(
+			final int idPartCount,
+			final int valueCount) {
+		return Integer.highestOneBit(Math.max(1,
+				Math.min(PostgresJpaRepositoryImpl.MAX_INSERT_BATCH_ROWS, (PostgresJpaRepositoryImpl.MAX_BIND_PARAMETERS - valueCount) / idPartCount)));
+	}
+
+	/**
+	 * Calculates how many rows the next statement writes: the largest power of two within both the
+	 * rows left and the batch size, so an entity only uses a few statement shapes (at most ten).
+	 *
+	 * @param  remaining Rows left to insert (at least one).
+	 * @param  batchSize Most rows per statement (a power of two).
+	 * @return           Rows in the next statement.
+	 */
+	static int calculateChunkSize(
+			final int remaining,
+			final int batchSize) {
+		return Integer.highestOneBit(Math.min(remaining, batchSize));
+	}
+
+	/**
+	 * Sorts ids without duplicates, so that concurrent batches lock rows in the same order: in their
+	 * natural order when they are all comparable, otherwise by {@code String.valueOf}.
+	 *
+	 * @param  <K> Id type.
+	 * @param  ids Ids (none {@code null}).
+	 * @return     The distinct ids, sorted.
+	 */
+	@SuppressWarnings({ "unchecked", "rawtypes" })
+	static <K> List<K> sortDistinctIds(
+			final Collection<K> ids) {
+		final List<K> distinct = new ArrayList<>(new LinkedHashSet<>(ids));
+		if (distinct.stream().allMatch(Comparable.class::isInstance)) {
+			distinct.sort((Comparator) Comparator.naturalOrder());
+		}
+		else {
+			distinct.sort(Comparator.comparing(String::valueOf));
+		}
+		return distinct;
+	}
+
+	/**
+	 * Inserts the ids that have no row yet, each with the same values, in one multi-row statement.
+	 *
+	 * @param  mapping Insert mapping.
+	 * @param  ids     Ids (at most {@link #calculateInsertBatchSize(int, int)}).
+	 * @param  values  Value attributes and their values, in a stable order.
+	 * @return         How many rows were inserted.
+	 */
+	private int insertChunkIfMissing(
+			final InsertMapping mapping,
+			final List<I> ids,
+			final List<Map.Entry<InsertMapping.InsertedAttribute, Object>> values) {
+		final List<InsertMapping.IdPart> idParts = mapping.getIdParts();
+		// The statement text is built from metamodel names only; ids and values are bound parameters.
+		final String idColumns = idParts.stream().map(idPart -> idPart.attribute().path()).collect(Collectors.joining(", "));
+		final String columns = Stream
+				.concat(idParts.stream().map(idPart -> idPart.attribute().path()), values.stream().map(value -> value.getKey().path()))
+				.collect(Collectors.joining(", "));
+		final String rows = IntStream.range(0, ids.size())
+				.mapToObj(row -> Stream.concat(IntStream.range(0, idParts.size()).mapToObj(part -> ":id_" + row + "_" + part),
+						IntStream.range(0, values.size()).mapToObj(value -> ":value_" + value)).collect(Collectors.joining(", ", "(", ")")))
+				.collect(Collectors.joining(", "));
+		@SuppressWarnings("unchecked")
+		final org.hibernate.query.Query<Object> insert = this.entityManager
+				.createQuery("INSERT INTO " + this.entityInformation.getEntityName() + " (" + columns + ") VALUES " + rows + " ON CONFLICT (" + idColumns
+						+ ") DO NOTHING")
+				.unwrap(org.hibernate.query.Query.class);
+		for (int row = 0; row < ids.size(); row++) {
+			for (int part = 0; part < idParts.size(); part++) {
+				final InsertMapping.IdPart idPart = idParts.get(part);
+				insert.setParameter("id_" + row + "_" + part, idPart.readValue(ids.get(row)), idPart.attribute().type());
+			}
+		}
+		for (int value = 0; value < values.size(); value++) {
+			// Typed by the attribute's mapping so its AttributeConverter applies (an untyped Map, for
+			// instance, would otherwise be bound as bytea).
+			insert.setParameter("value_" + value, values.get(value).getValue(), values.get(value).getKey().type());
+		}
+		return insert.executeUpdate();
+	}
+
+	/**
+	 * @see org.coldis.library.persistence.repository.PostgresJpaRepository#insertAllIfMissing(java.util.Collection,
+	 *      java.util.Map)
+	 */
+	@Override
+	@Transactional
+	public int insertAllIfMissing(
+			final Collection<I> ids,
+			final Map<String, Object> values) {
+		if ((ids == null) || ids.stream().anyMatch(Objects::isNull) || (values == null)) {
+			throw new IllegalArgumentException("insertAllIfMissing needs ids without nulls and a values map: " + this.entityInformation.getEntityName());
+		}
+		int inserted = 0;
+		if (!ids.isEmpty()) {
+			final InsertMapping mapping = this.getInsertMapping();
+			final List<Map.Entry<InsertMapping.InsertedAttribute, Object>> resolvedValues = values.entrySet().stream()
+					.sorted(Map.Entry.comparingByKey())
+					.map(value -> new AbstractMap.SimpleImmutableEntry<>(mapping.getValueAttribute(value.getKey()), value.getValue()))
+					.collect(Collectors.toList());
+			final List<I> pending = PostgresJpaRepositoryImpl.sortDistinctIds(ids);
+			final int batchSize = PostgresJpaRepositoryImpl.calculateInsertBatchSize(mapping.getIdParts().size(), resolvedValues.size());
+			int start = 0;
+			while (start < pending.size()) {
+				final int chunkSize = PostgresJpaRepositoryImpl.calculateChunkSize(pending.size() - start, batchSize);
+				inserted += this.insertChunkIfMissing(mapping, pending.subList(start, start + chunkSize), resolvedValues);
+				start += chunkSize;
+			}
+		}
+		return inserted;
+	}
+
+	/**
+	 * @see org.coldis.library.persistence.repository.PostgresJpaRepository#insertIfMissing(java.lang.Object,
+	 *      java.util.Map)
+	 */
+	@Override
+	@Transactional
+	public boolean insertIfMissing(
+			final I id,
+			final Map<String, Object> values) {
+		if (id == null) {
+			throw new IllegalArgumentException("insertIfMissing needs an id: " + this.entityInformation.getEntityName());
+		}
+		return this.insertAllIfMissing(List.of(id), values) > 0;
 	}
 
 	/**
