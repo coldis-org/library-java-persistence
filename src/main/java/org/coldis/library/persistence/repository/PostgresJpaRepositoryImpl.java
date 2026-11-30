@@ -292,77 +292,73 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 	}
 
 	/**
-	 * Reads an id part's value as a comparable, for the lock order.
-	 *
-	 * @param  idPart Id part.
-	 * @param  id     Id.
-	 * @return        The part's value.
-	 */
-	@SuppressWarnings("unchecked")
-	private static Comparable<Object> readComparablePart(
-			final InsertMapping.IdPart idPart,
-			final Object id) {
-		final Object value = idPart.readValue(id);
-		if (!(value instanceof Comparable)) {
-			throw new IllegalArgumentException("insertAllIfMissing sorts ids by their parts for the lock order, and this part isn't comparable: "
-					+ idPart.attribute().path());
-		}
-		return (Comparable<Object>) value;
-	}
-
-	/**
-	 * Checks that every part of every id is present.
-	 *
-	 * @param <K>     Id type.
-	 * @param ids     Ids (none {@code null}).
-	 * @param idParts Id parts of the entity.
-	 */
-	static <K> void checkIdPartsPresent(
-			final Collection<K> ids,
-			final List<InsertMapping.IdPart> idParts) {
-		for (final K id : ids) {
-			for (final InsertMapping.IdPart idPart : idParts) {
-				if (idPart.readValue(id) == null) {
-					throw new IllegalArgumentException("insertIfMissing got an id with a missing part: " + idPart.attribute().path());
-				}
-			}
-		}
-	}
-
-	/**
-	 * Sorts ids without duplicates, so that concurrent batches lock rows in the same order: by their
-	 * id part values, compared part by part. A batch of more than one id needs comparable parts.
+	 * Reads the part values of each distinct id once, rejecting an id with a missing part.
 	 *
 	 * @param  <K>     Id type.
 	 * @param  ids     Ids (none {@code null}).
 	 * @param  idParts Id parts of the entity.
-	 * @return         The distinct ids, sorted.
+	 * @return         The part values of each distinct id, in id part order.
 	 */
-	static <K> List<K> sortDistinctIds(
+	static <K> List<Object[]> readIdPartValues(
 			final Collection<K> ids,
 			final List<InsertMapping.IdPart> idParts) {
-		final List<K> distinct = new ArrayList<>(new LinkedHashSet<>(ids));
-		if (distinct.size() > 1) {
-			Comparator<K> comparator = (first, second) -> 0;
-			for (final InsertMapping.IdPart idPart : idParts) {
-				comparator = comparator.thenComparing(id -> PostgresJpaRepositoryImpl.readComparablePart(idPart, id));
+		final List<Object[]> rows = new ArrayList<>();
+		for (final K id : new LinkedHashSet<>(ids)) {
+			final Object[] partValues = new Object[idParts.size()];
+			for (int idPartIndex = 0; idPartIndex < idParts.size(); idPartIndex++) {
+				partValues[idPartIndex] = idParts.get(idPartIndex).readValue(id);
+				if (partValues[idPartIndex] == null) {
+					throw new IllegalArgumentException("insertIfMissing got an id with a missing part: " + idParts.get(idPartIndex).attribute().path());
+				}
 			}
-			distinct.sort(comparator);
+			rows.add(partValues);
 		}
-		return distinct;
+		return rows;
+	}
+
+	/**
+	 * Sorts ids by their part values, compared part by part, so that concurrent batches lock rows in
+	 * the same order. More than one id needs comparable parts.
+	 *
+	 * @param  rows    Part values of each distinct id.
+	 * @param  idParts Id parts of the entity (for messages).
+	 * @return         The rows, sorted.
+	 */
+	@SuppressWarnings("unchecked")
+	static List<Object[]> sortIdPartValues(
+			final List<Object[]> rows,
+			final List<InsertMapping.IdPart> idParts) {
+		final List<Object[]> sorted = new ArrayList<>(rows);
+		if (sorted.size() > 1) {
+			for (final Object[] partValues : sorted) {
+				for (int idPartIndex = 0; idPartIndex < idParts.size(); idPartIndex++) {
+					if (!(partValues[idPartIndex] instanceof Comparable)) {
+						throw new IllegalArgumentException("insertAllIfMissing sorts ids by their parts for the lock order, and this part isn't comparable: "
+								+ idParts.get(idPartIndex).attribute().path());
+					}
+				}
+			}
+			Comparator<Object[]> comparator = (first, second) -> 0;
+			for (int idPartIndex = 0; idPartIndex < idParts.size(); idPartIndex++) {
+				final int comparedIndex = idPartIndex;
+				comparator = comparator.thenComparing(partValues -> (Comparable<Object>) partValues[comparedIndex]);
+			}
+			sorted.sort(comparator);
+		}
+		return sorted;
 	}
 
 	/**
 	 * Inserts the ids that have no row yet, each with the same values, in one multi-row statement.
 	 *
 	 * @param  mapping Insert mapping.
-	 * @param  ids     Ids (at most {@link #calculateInsertBatchSize(int, int)}).
+	 * @param  ids     Part values of each id (at most {@link #calculateInsertBatchSize(int, int)}).
 	 * @param  values  Value attributes and their values, in a stable order.
 	 * @return         How many rows were inserted.
 	 */
 	private int insertChunkIfMissing(
 			final InsertMapping mapping,
-			final List<I> ids,
+			final List<Object[]> ids,
 			final List<Map.Entry<InsertMapping.InsertedAttribute, Object>> values) {
 		final List<InsertMapping.IdPart> idParts = mapping.getIdParts();
 		// The statement text is built from metamodel names only; ids and values are bound parameters.
@@ -381,8 +377,7 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 				.unwrap(org.hibernate.query.Query.class);
 		for (int rowIndex = 0; rowIndex < ids.size(); rowIndex++) {
 			for (int idPartIndex = 0; idPartIndex < idParts.size(); idPartIndex++) {
-				final InsertMapping.IdPart idPart = idParts.get(idPartIndex);
-				insert.setParameter("id_" + rowIndex + "_" + idPartIndex, idPart.readValue(ids.get(rowIndex)), idPart.attribute().type());
+				insert.setParameter("id_" + rowIndex + "_" + idPartIndex, ids.get(rowIndex)[idPartIndex], idParts.get(idPartIndex).attribute().type());
 			}
 		}
 		for (int valueIndex = 0; valueIndex < values.size(); valueIndex++) {
@@ -413,8 +408,8 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 					.sorted(Map.Entry.comparingByKey())
 					.map(attributeValue -> new AbstractMap.SimpleImmutableEntry<>(mapping.getValueAttribute(attributeValue.getKey()), attributeValue.getValue()))
 					.collect(Collectors.toList());
-			PostgresJpaRepositoryImpl.checkIdPartsPresent(ids, mapping.getIdParts());
-			final List<I> pending = PostgresJpaRepositoryImpl.sortDistinctIds(ids, mapping.getIdParts());
+			final List<Object[]> pending = PostgresJpaRepositoryImpl.sortIdPartValues(PostgresJpaRepositoryImpl.readIdPartValues(ids, mapping.getIdParts()),
+					mapping.getIdParts());
 			final int batchSize = PostgresJpaRepositoryImpl.calculateInsertBatchSize(mapping.getIdParts().size(), resolvedValues.size());
 			int start = 0;
 			while (start < pending.size()) {

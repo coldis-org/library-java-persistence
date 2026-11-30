@@ -1,5 +1,9 @@
 package org.coldis.library.persistence.repository;
 
+import java.beans.PropertyDescriptor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Member;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -12,12 +16,15 @@ import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.metamodel.mapping.BasicValuedModelPart;
 import org.hibernate.metamodel.mapping.ModelPart;
 import org.hibernate.metamodel.mapping.ModelPartContainer;
+import org.hibernate.persister.entity.AbstractEntityPersister;
 import org.hibernate.persister.entity.EntityPersister;
 import org.hibernate.query.BindableType;
-import org.springframework.beans.BeanWrapper;
-import org.springframework.beans.PropertyAccessorFactory;
+import org.springframework.beans.BeanUtils;
+import org.springframework.core.annotation.AnnotationUtils;
+import org.springframework.util.ReflectionUtils;
 
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.IdClass;
 import jakarta.persistence.metamodel.Attribute;
 import jakarta.persistence.metamodel.EntityType;
 import jakarta.persistence.metamodel.ManagedType;
@@ -53,30 +60,73 @@ final class InsertMapping {
 	/**
 	 * A part of the id.
 	 *
-	 * @param attribute    The written attribute.
-	 * @param propertyName Name of the id object's property holding the part's value (the attribute
-	 *                         name, as JPA requires of id classes and embedded ids), or {@code null}
-	 *                         when the id object is the value (a single basic id).
+	 * @param attribute The written attribute.
+	 * @param accessor  The id object's getter or field holding the part's value (decided once: the
+	 *                      getter when there is one, otherwise the field), or {@code null} when the id
+	 *                      object is the value (a single basic id).
 	 */
 	record IdPart(
 			InsertedAttribute attribute,
-			String propertyName) {
+			Member accessor) {
 
 		/**
-		 * Reads the part's value from an id: through its getter when it has one (property access),
-		 * otherwise through the field of that name (field access).
+		 * Reads the part's value from an id.
 		 *
 		 * @param  id Id.
 		 * @return    The part's value.
 		 */
 		Object readValue(
 				final Object id) {
-			final BeanWrapper idBean = (this.propertyName == null ? null : PropertyAccessorFactory.forBeanPropertyAccess(id));
-			return (idBean == null ? id
-					: (idBean.isReadableProperty(this.propertyName) ? idBean.getPropertyValue(this.propertyName)
-							: PropertyAccessorFactory.forDirectFieldAccess(id).getPropertyValue(this.propertyName)));
+			final Object value;
+			if (this.accessor == null) {
+				value = id;
+			}
+			else if (this.accessor instanceof final Method getter) {
+				value = ReflectionUtils.invokeMethod(getter, id);
+			}
+			else {
+				value = ReflectionUtils.getField((Field) this.accessor, id);
+			}
+			return value;
 		}
 
+	}
+
+	/**
+	 * Creates an id part, deciding once how its value is read from the id object: through the getter
+	 * of that property when there is one (property access), otherwise through the field of that name
+	 * (field access). JPA requires id classes and embedded ids to name them after the attribute.
+	 *
+	 * @param  attribute    The written attribute.
+	 * @param  idType       Id object type ({@code null} for a single basic id).
+	 * @param  propertyName Property (attribute) name in the id object ({@code null} for a single basic
+	 *                          id).
+	 * @return              The id part.
+	 */
+	static IdPart createIdPart(
+			final InsertedAttribute attribute,
+			final Class<?> idType,
+			final String propertyName) {
+		Member accessor = null;
+		if (propertyName != null) {
+			final PropertyDescriptor property = BeanUtils.getPropertyDescriptor(idType, propertyName);
+			if ((property != null) && (property.getReadMethod() != null)) {
+				accessor = property.getReadMethod();
+			}
+			else {
+				accessor = ReflectionUtils.findField(idType, propertyName);
+			}
+			if (accessor == null) {
+				throw new IllegalArgumentException("insertIfMissing found no getter or field for id part " + propertyName + " in " + idType.getName());
+			}
+			if (accessor instanceof final Method getter) {
+				ReflectionUtils.makeAccessible(getter);
+			}
+			else {
+				ReflectionUtils.makeAccessible((Field) accessor);
+			}
+		}
+		return new IdPart(attribute, accessor);
 	}
 
 	/** Entity name (for messages). */
@@ -105,6 +155,12 @@ final class InsertMapping {
 		this.entityName = entityName;
 		this.entityType = entityManager.getMetamodel().entity(domainClass);
 		this.persister = entityManager.getEntityManagerFactory().unwrap(SessionFactoryImplementor.class).getMappingMetamodel().getEntityDescriptor(domainClass);
+		if (this.persister.getEntityMetamodel().isInherited() || this.persister.getEntityMetamodel().hasSubclasses()) {
+			throw new IllegalArgumentException("insertIfMissing does not support entities in an inheritance hierarchy: " + entityName);
+		}
+		if ((this.persister instanceof final AbstractEntityPersister tablePersister) && (tablePersister.getTableSpan() > 1)) {
+			throw new IllegalArgumentException("insertIfMissing does not support entities spanning more than one table (secondary tables): " + entityName);
+		}
 		this.idParts = List.copyOf(this.collectIdParts());
 	}
 
@@ -156,18 +212,21 @@ final class InsertMapping {
 				for (final SingularAttribute<?, ?> partAttribute : InsertMapping.sortByName(((ManagedType<?>) idAttribute.getType()).getSingularAttributes(),
 						Attribute::getName)) {
 					final String path = idAttribute.getName() + "." + partAttribute.getName();
-					parts.add(new IdPart(this.createInsertedAttribute(path, ((ModelPartContainer) idPart).findSubPart(partAttribute.getName(), null)),
-							partAttribute.getName()));
+					parts.add(InsertMapping.createIdPart(this.createInsertedAttribute(path, ((ModelPartContainer) idPart).findSubPart(partAttribute.getName(), null)),
+							idAttribute.getJavaType(), partAttribute.getName()));
 				}
 			}
 			else {
-				parts.add(new IdPart(this.createInsertedAttribute(idAttribute.getName(), idPart), null));
+				parts.add(InsertMapping.createIdPart(this.createInsertedAttribute(idAttribute.getName(), idPart), null, null));
 			}
 		}
 		else {
+			// The metamodel has no id type for an @IdClass entity: the id class is the annotation's.
+			final Class<?> idClass = AnnotationUtils.findAnnotation(this.entityType.getJavaType(), IdClass.class).value();
 			for (final SingularAttribute<?, ?> idClassAttribute : InsertMapping.sortByName(this.entityType.getIdClassAttributes(), Attribute::getName)) {
-				parts.add(new IdPart(this.createInsertedAttribute(idClassAttribute.getName(), this.persister.findSubPart(idClassAttribute.getName(), null)),
-						idClassAttribute.getName()));
+				parts.add(InsertMapping.createIdPart(
+						this.createInsertedAttribute(idClassAttribute.getName(), this.persister.findSubPart(idClassAttribute.getName(), null)),
+						idClass, idClassAttribute.getName()));
 			}
 		}
 		return parts;

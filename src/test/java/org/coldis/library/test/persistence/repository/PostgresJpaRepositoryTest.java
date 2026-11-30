@@ -1,6 +1,7 @@
 package org.coldis.library.test.persistence.repository;
 
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -26,6 +27,7 @@ import org.coldis.library.test.persistence.TestApplication;
 import org.coldis.library.test.persistence.keyvalue.TestValue;
 import org.coldis.library.test.persistence.model.TestEntity;
 import org.coldis.library.test.persistence.model.TestEntityRepository;
+import org.coldis.library.test.persistence.model.TestObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -89,6 +91,12 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 
 	@Autowired
 	private TestFieldInsertEntityRepository fieldInsertRepository;
+
+	@Autowired
+	private TestTimestampedInsertEntityRepository timestampedInsertRepository;
+
+	@Autowired
+	private TestSecondaryTableInsertEntityRepository secondaryTableInsertRepository;
 
 	@PersistenceContext
 	private EntityManager entityManager;
@@ -395,11 +403,15 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 		values.put("options", Map.of("channel", "sms"));
 		values.put("details.label", "label");
 		values.put("details.weight", 3);
+		final TestObject attribute = new TestObject();
+		attribute.setAttribute2("typable");
+		values.put("attribute", attribute);
 		Assertions.assertTrue(this.insertIfMissingInNewTransaction(code, values));
 		final TestInsertEntity stored = this.findInsertEntity(code);
 		Assertions.assertEquals(7L, stored.getCounter());
 		Assertions.assertEquals("label", stored.getDetails().getLabel());
 		Assertions.assertEquals(3, stored.getDetails().getWeight());
+		Assertions.assertEquals("typable", stored.getAttribute().getAttribute2(), "the typable JSON attribute goes through its converter too");
 		Assertions.assertEquals("{\"channel\": \"sms\"}", this.findStoredOptions(code),
 				"the Map goes through its converter to JSONB, as the attribute's Hibernate type binds it");
 
@@ -501,8 +513,8 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 			thread.join(TimeUnit.SECONDS.toMillis(30));
 			Assertions.assertFalse(thread.isAlive(), "each batch should have finished");
 		}
-		// The sort itself is unit-tested (testSortDistinctIds); this test fails with PostgreSQL's
-		// deadlock error when the sort is removed.
+		// Likely, not certain, to deadlock without the sort (it did in every local run with the sort
+		// removed); the deterministic check of the sort is testSortIdPartValues.
 		Assertions.assertFalse(failed.get(), "neither batch may fail (a deadlock would abort one)");
 		Assertions.assertEquals(400, inserted.get(), "every distinct id is inserted exactly once across both batches");
 	}
@@ -609,6 +621,44 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 		final String insertFirst = PostgresJpaRepositoryTest.createUniqueKey("insert-first");
 		Assertions.assertEquals(5L, this.findOrInsertCounter(insertFirst, 5L, true), "a missing row is inserted");
 		Assertions.assertEquals(5L, this.findOrInsertCounter(insertFirst, 50L, true), "an existing row is returned unchanged");
+	}
+
+	/**
+	 * In one transaction: finds or inserts the row, fills an attribute that wasn't among the values
+	 * and saves it.
+	 */
+	@Transactional(propagation = Propagation.REQUIRES_NEW)
+	public void findOrInsertFillAndSave(
+			final String code,
+			final LocalDateTime insertedAt) {
+		final TestTimestampedInsertEntity entity = this.timestampedInsertRepository.findByIdForUpdateOrInsert(code,
+				Map.of("createdAt", insertedAt, "updatedAt", insertedAt));
+		Assertions.assertNull(entity.getPreUpdateCount(), "no hook ran on the insert");
+		entity.setLabel("filled");
+		this.timestampedInsertRepository.saveAndFlush(entity);
+	}
+
+	@Test
+	@DisplayName("the hooks run on the locked save that follows the insert, not on the insert: listener times and @PreUpdate")
+	public void testFindByIdForUpdateOrInsertThenSaveRunsHooks() {
+		final String code = PostgresJpaRepositoryTest.createUniqueKey("insert-then-save");
+		final LocalDateTime insertedAt = LocalDateTime.of(2020, 1, 2, 3, 4, 5);
+		this.findOrInsertFillAndSave(code, insertedAt);
+		final TestTimestampedInsertEntity stored = this.timestampedInsertRepository.findByIdForRead(code).orElseThrow();
+		Assertions.assertEquals("filled", stored.getLabel());
+		Assertions.assertEquals(1, stored.getPreUpdateCount(), "@PreUpdate ran once, on the save");
+		Assertions.assertEquals(insertedAt, stored.getCreatedAt(), "the creation time given to the insert is kept");
+		Assertions.assertTrue(stored.getUpdatedAt().isAfter(insertedAt), "the timestamp listener set the update time on the save");
+	}
+
+	@Test
+	@DisplayName("insertIfMissing rejects entities spanning more than one table")
+	public void testInsertIfMissingRejectsSecondaryTable() {
+		final IllegalArgumentException failure = PostgresJpaRepositoryTest.findCause(Assertions.assertThrows(Throwable.class,
+				() -> this.secondaryTableInsertRepository.insertIfMissing(PostgresJpaRepositoryTest.createUniqueKey("secondary-table"))),
+				IllegalArgumentException.class);
+		Assertions.assertNotNull(failure, "an entity with a secondary table is rejected");
+		Assertions.assertTrue(failure.getMessage().contains("more than one table"), failure.getMessage());
 	}
 
 	@Test

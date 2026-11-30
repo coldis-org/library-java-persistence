@@ -76,20 +76,39 @@ public class PostgresJpaRepositoryImplTest {
 
 	}
 
-	/** Id parts of {@link RenamedId}. */
-	private static final List<InsertMapping.IdPart> RENAMED_ID_PARTS = List.of(new InsertMapping.IdPart(new InsertMapping.InsertedAttribute("kind", null), "kind"),
-			new InsertMapping.IdPart(new InsertMapping.InsertedAttribute("recipient", null), "recipient"));
+	/** Id parts of {@link RenamedId}, read through the getters. */
+	private static final List<InsertMapping.IdPart> RENAMED_ID_PARTS = List.of(
+			InsertMapping.createIdPart(new InsertMapping.InsertedAttribute("kind", null), RenamedId.class, "kind"),
+			InsertMapping.createIdPart(new InsertMapping.InsertedAttribute("recipient", null), RenamedId.class, "recipient"));
+
+	/**
+	 * Reads, then sorts, the part values of ids.
+	 */
+	private static List<List<Object>> sortIds(
+			final List<?> ids,
+			final List<InsertMapping.IdPart> idParts) {
+		return PostgresJpaRepositoryImpl.sortIdPartValues(PostgresJpaRepositoryImpl.readIdPartValues(ids, idParts), idParts).stream().map(List::of).toList();
+	}
 
 	@Test
 	@DisplayName("ids are de-duplicated and sorted by their parts, read through the getters")
-	public void testSortDistinctIds() {
-		Assertions.assertEquals(List.of(1L, 2L, 3L),
-				PostgresJpaRepositoryImpl.sortDistinctIds(List.of(3L, 1L, 2L, 3L), List.of(new InsertMapping.IdPart(new InsertMapping.InsertedAttribute("id", null), null))));
-		final RenamedId firstKindB = new RenamedId(1, "b");
-		final RenamedId firstKindA = new RenamedId(1, "a");
+	public void testSortIdPartValues() {
+		Assertions.assertEquals(List.of(List.of(1L), List.of(2L), List.of(3L)),
+				PostgresJpaRepositoryImplTest.sortIds(List.of(3L, 1L, 2L, 3L), List.of(InsertMapping.createIdPart(new InsertMapping.InsertedAttribute("id", null), null, null))));
 		final RenamedId secondKindA = new RenamedId(2, "a");
-		Assertions.assertEquals(List.of(firstKindA, firstKindB, secondKindA),
-				PostgresJpaRepositoryImpl.sortDistinctIds(List.of(secondKindA, firstKindB, firstKindA, secondKindA), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
+		Assertions.assertEquals(List.of(List.of(1, "a"), List.of(1, "b"), List.of(2, "a")), PostgresJpaRepositoryImplTest
+				.sortIds(List.of(secondKindA, new RenamedId(1, "b"), new RenamedId(1, "a"), secondKindA), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
+	}
+
+	@Test
+	@DisplayName("an id part is read through its getter when there is one, otherwise through its field")
+	public void testCreateIdPartAccessor() {
+		Assertions.assertInstanceOf(java.lang.reflect.Method.class, PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS.get(0).accessor());
+		final InsertMapping.IdPart fieldPart = InsertMapping.createIdPart(new InsertMapping.InsertedAttribute("kindCode", null), RenamedId.class, "kindCode");
+		Assertions.assertInstanceOf(java.lang.reflect.Field.class, fieldPart.accessor());
+		Assertions.assertEquals(7, fieldPart.readValue(new RenamedId(7, "a")));
+		Assertions.assertThrows(IllegalArgumentException.class,
+				() -> InsertMapping.createIdPart(new InsertMapping.InsertedAttribute("unknown", null), RenamedId.class, "unknown"));
 	}
 
 	@Test
@@ -100,22 +119,19 @@ public class PostgresJpaRepositoryImplTest {
 
 	@Test
 	@DisplayName("an id with a missing part is rejected, naming the part")
-	public void testCheckIdPartsPresent() {
+	public void testReadIdPartValuesRejectsMissingPart() {
 		final IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
-				() -> PostgresJpaRepositoryImpl.checkIdPartsPresent(List.of(new RenamedId(1, "a"), new RenamedId(2, null)), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
+				() -> PostgresJpaRepositoryImpl.readIdPartValues(List.of(new RenamedId(1, "a"), new RenamedId(2, null)), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
 		Assertions.assertTrue(failure.getMessage().contains("missing part") && failure.getMessage().contains("recipient"), failure.getMessage());
-		Assertions.assertDoesNotThrow(() -> PostgresJpaRepositoryImpl.checkIdPartsPresent(List.of(new RenamedId(1, "a")), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
 	}
 
 	@Test
 	@DisplayName("a batch of ids whose parts aren't comparable is rejected; a single such id isn't sorted")
-	public void testSortDistinctIdsRejectsNonComparableParts() {
-		final RenamedId first = new RenamedId(1, new Object());
-		final RenamedId second = new RenamedId(1, new Object());
-		final IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
-				() -> PostgresJpaRepositoryImpl.sortDistinctIds(List.of(first, second), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
-		Assertions.assertTrue(failure.getMessage().contains("recipient"), failure.getMessage());
-		Assertions.assertEquals(List.of(first), PostgresJpaRepositoryImpl.sortDistinctIds(List.of(first), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
+	public void testSortIdPartValuesRejectsNonComparableParts() {
+		final IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class, () -> PostgresJpaRepositoryImplTest
+				.sortIds(List.of(new RenamedId(1, new Object()), new RenamedId(1, new Object())), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
+		Assertions.assertTrue(failure.getMessage().contains("isn't comparable") && failure.getMessage().contains("recipient"), failure.getMessage());
+		Assertions.assertEquals(1, PostgresJpaRepositoryImplTest.sortIds(List.of(new RenamedId(1, new Object())), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS).size());
 	}
 
 }
