@@ -456,6 +456,12 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 			Assertions.assertEquals(1L, this.findInsertEntity(String.format("%s-%04d", prefix, index)).getCounter(), "row " + index);
 		}
 		Assertions.assertEquals(0, this.insertRepository.insertAllIfMissing(codes, Map.of("counter", 2L)), "a repeated batch inserts nothing");
+
+		// A batch with a converted value: every row gets it through the converter, as JSONB.
+		final List<String> optionCodes = List.of(prefix + "-options-a", prefix + "-options-b", prefix + "-options-c");
+		Assertions.assertEquals(3, this.insertRepository.insertAllIfMissing(optionCodes, Map.of("options", Map.of("channel", "sms"), "counter", 3L)));
+		Assertions.assertEquals("{\"channel\": \"sms\"}", this.findStoredOptions(prefix + "-options-a"));
+		Assertions.assertEquals("{\"channel\": \"sms\"}", this.findStoredOptions(prefix + "-options-c"));
 		Assertions.assertEquals(0, this.insertRepository.insertAllIfMissing(List.of(), Map.of()), "no ids insert nothing");
 	}
 
@@ -541,6 +547,28 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 					nameAndMessage.getKey() + ": " + cause.getMessage());
 		}));
 		Assertions.assertNull(this.findInsertEntity(code), "nothing is inserted");
+		final Map<String, Object> nullName = new HashMap<>();
+		nullName.put(null, 1L);
+		final IllegalArgumentException nullNameFailure = PostgresJpaRepositoryTest
+				.findCause(Assertions.assertThrows(Throwable.class, () -> this.insertRepository.insertIfMissing(code, nullName)), IllegalArgumentException.class);
+		Assertions.assertNotNull(nullNameFailure, "a null value name is rejected");
+		Assertions.assertTrue(nullNameFailure.getMessage().contains("null names"), nullNameFailure.getMessage());
+	}
+
+	@Test
+	@DisplayName("insertIfMissing rejects id parts given as values, for @IdClass and @EmbeddedId ids")
+	public void testInsertIfMissingRejectsCompositeIdPartValues() {
+		final String recipient = PostgresJpaRepositoryTest.createUniqueKey("recipient");
+		final Map<String, Executable> insertsByAttribute = Map.of("kind",
+				() -> this.compositeInsertRepository.insertIfMissing(new TestCompositeInsertKey(1, recipient), Map.of("kind", 2)), "key.kind",
+				() -> this.embeddedIdInsertRepository.insertIfMissing(new TestCompositeInsertKey(1, recipient), Map.of("key.kind", 2)));
+		Assertions.assertAll(insertsByAttribute.entrySet().stream().map(attributeAndInsert -> (Executable) () -> {
+			final IllegalArgumentException failure = PostgresJpaRepositoryTest
+					.findCause(Assertions.assertThrows(Throwable.class, attributeAndInsert.getValue()), IllegalArgumentException.class);
+			Assertions.assertNotNull(failure, attributeAndInsert.getKey() + ": expected a rejection");
+			Assertions.assertTrue(failure.getMessage().contains("id") && failure.getMessage().contains(attributeAndInsert.getKey()),
+					attributeAndInsert.getKey() + ": " + failure.getMessage());
+		}));
 	}
 
 	@Test

@@ -290,11 +290,14 @@ public interface PostgresJpaRepository<T, I> extends JpaRepository<T, I> {
 	 * listeners or validation, a bare insert must be followed by a locked save (insert-if-missing,
 	 * lock with {@link #findByIdForUpdateWait(Object)}, fill, save): the save runs every hook, as an
 	 * update. Timestamps and history are written only by that save, and only when it changes the row,
-	 * so pass {@code createdAt}/{@code updatedAt} among the values, or always save.
+	 * so pass {@code createdAt}/{@code updatedAt} among the values, or always save. The values get no
+	 * bean validation either: they must already be valid, or go through the locked save before the
+	 * transaction commits; rules that must hold on every write path belong in database constraints.
 	 *
 	 * <p>The keys of {@code values} are entity attribute names (embedded parts as
-	 * {@code embedded.part}), checked against the JPA metamodel; an unknown name, an id part, a
-	 * collection or an association is rejected with {@link IllegalArgumentException} naming it. Each
+	 * {@code embedded.part}), checked against the JPA metamodel; a {@code null} name, an unknown name,
+	 * an id part, a collection or an association is rejected with {@link IllegalArgumentException}
+	 * naming it. Each
 	 * value is bound with its attribute's Hibernate type, so its {@code AttributeConverter} applies.
 	 * The statement text is built from metamodel names only, never from the caller's text.
 	 *

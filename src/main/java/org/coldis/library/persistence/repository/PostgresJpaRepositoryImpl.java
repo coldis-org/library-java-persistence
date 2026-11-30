@@ -261,18 +261,20 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 
 	/**
 	 * Calculates the most rows one insert statement writes: the largest power of two within
-	 * {@link #MAX_INSERT_BATCH_ROWS} and within the JDBC limit on bind parameters per statement (each
-	 * row binds its id parts; the values are bound once per statement).
+	 * {@link #MAX_INSERT_BATCH_ROWS} and within the JDBC limit on bind parameters per statement. Each
+	 * row takes a JDBC parameter per id part and per value: Hibernate renders every occurrence of a
+	 * named parameter as its own placeholder, so a value shared by the rows still counts once per
+	 * row.
 	 *
-	 * @param  idPartCount Id parts bound per row.
-	 * @param  valueCount  Values bound once per statement.
+	 * @param  idPartCount Id parts per row.
+	 * @param  valueCount  Values per row.
 	 * @return             Rows per statement (a power of two, at least one).
 	 */
 	static int calculateInsertBatchSize(
 			final int idPartCount,
 			final int valueCount) {
-		return Integer.highestOneBit(Math.max(1,
-				Math.min(PostgresJpaRepositoryImpl.MAX_INSERT_BATCH_ROWS, (PostgresJpaRepositoryImpl.MAX_BIND_PARAMETERS - valueCount) / idPartCount)));
+		return Integer.highestOneBit(
+				Math.max(1, Math.min(PostgresJpaRepositoryImpl.MAX_INSERT_BATCH_ROWS, PostgresJpaRepositoryImpl.MAX_BIND_PARAMETERS / (idPartCount + valueCount))));
 	}
 
 	/**
@@ -381,8 +383,9 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 	public int insertAllIfMissing(
 			final Collection<I> ids,
 			final Map<String, Object> values) {
-		if ((ids == null) || ids.stream().anyMatch(Objects::isNull) || (values == null)) {
-			throw new IllegalArgumentException("insertAllIfMissing needs ids without nulls and a values map: " + this.entityInformation.getEntityName());
+		if ((ids == null) || ids.stream().anyMatch(Objects::isNull) || (values == null) || values.keySet().stream().anyMatch(Objects::isNull)) {
+			throw new IllegalArgumentException(
+					"insertAllIfMissing needs ids without nulls and a values map without null names: " + this.entityInformation.getEntityName());
 		}
 		int inserted = 0;
 		if (!ids.isEmpty()) {

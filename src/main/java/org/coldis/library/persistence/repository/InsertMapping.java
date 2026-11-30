@@ -26,6 +26,11 @@ import jakarta.persistence.metamodel.SingularAttribute;
  * attribute mappings, for each attribute's bind type), so a Hibernate upgrade touches this class
  * only; the repository builds and runs the statement.
  *
+ * <p>It relies on Hibernate's internal mapping model ({@code EntityPersister}, {@code ModelPart},
+ * {@code JdbcMapping}), which isn't a stable API: re-check it on each Hibernate upgrade. The tests of
+ * single, {@code @EmbeddedId} and {@code @IdClass} ids, and of a converted value stored as JSONB,
+ * guard it.
+ *
  * <p>Every path comes from the JPA metamodel: the id paths from the entity's id attribute(s), and
  * each value path from an attribute name the caller gives, checked against the metamodel. Values
  * are bound with the attribute's own Hibernate type, so its {@code AttributeConverter} applies.

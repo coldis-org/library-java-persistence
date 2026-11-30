@@ -16,7 +16,9 @@ public class PostgresJpaRepositoryImplTest {
 	public void testCalculateInsertBatchSize() {
 		Assertions.assertEquals(512, PostgresJpaRepositoryImpl.calculateInsertBatchSize(1, 5), "a single id uses full batches");
 		Assertions.assertEquals(256, PostgresJpaRepositoryImpl.calculateInsertBatchSize(100, 0), "wide ids are bounded by the bind parameters (327, cut to 256)");
-		Assertions.assertEquals(64, PostgresJpaRepositoryImpl.calculateInsertBatchSize(100, 20000), "values bound once still count against the limit (127, cut to 64)");
+		Assertions.assertEquals(256, PostgresJpaRepositoryImpl.calculateInsertBatchSize(1, 100), "values count once per row (324 rows, cut to 256)");
+		Assertions.assertTrue((256 * (1 + 100)) <= 32767, "the wide-value batch stays under the bind parameter limit");
+		Assertions.assertEquals(1, PostgresJpaRepositoryImpl.calculateInsertBatchSize(100, 20000), "ids and values wider than the limit still insert one row");
 		Assertions.assertEquals(1, PostgresJpaRepositoryImpl.calculateInsertBatchSize(40000, 0), "ids wider than the limit still insert one row");
 	}
 
