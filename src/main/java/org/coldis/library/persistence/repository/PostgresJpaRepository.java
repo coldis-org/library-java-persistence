@@ -284,7 +284,8 @@ public interface PostgresJpaRepository<T, I> extends JpaRepository<T, I> {
 	 * inserts if missing and returns the row locked, ready to fill and save.
 	 *
 	 * <p>Only the id and the given values are written. Nothing runs on the insert: no lifecycle
-	 * callback, entity listener, value generator, history or bean validation, and the entity isn't
+	 * callback, entity listener, value generator, history (a {@code @HistoricalEntity}'s history is
+	 * written only by the follow-up save) or bean validation, and the entity isn't
 	 * attached to the persistence context. Any other column is left to its database default, so a
 	 * {@code NOT NULL} column without one fails loudly at the database. When the entity has history,
 	 * listeners or validation, a bare insert must be followed by a locked save (insert-if-missing,
@@ -325,8 +326,11 @@ public interface PostgresJpaRepository<T, I> extends JpaRepository<T, I> {
 	 * yet, each with the same values, and leaves existing rows untouched. The ids are de-duplicated
 	 * and sorted by their id part values, compared part by part, so that concurrent batches take
 	 * their row locks in the same order; a batch of more than one id whose parts aren't comparable is
-	 * rejected with {@link IllegalArgumentException}. Rows are written in multi-row statements of
-	 * bounded, power-of-two sizes.
+	 * rejected with {@link IllegalArgumentException}, and so is an id with a missing part. Rows are
+	 * written in multi-row statements of bounded, power-of-two sizes. As with
+	 * {@link #insertIfMissing(Object, Map)}, nothing runs on the insert: no history (a
+	 * {@code @HistoricalEntity}'s history is written only by the follow-up save), listener or
+	 * validation.
 	 *
 	 * @param  ids    Ids of the rows.
 	 * @param  values Attribute values written with every id (may be empty).

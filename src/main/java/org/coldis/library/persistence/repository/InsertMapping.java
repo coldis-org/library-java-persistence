@@ -1,9 +1,12 @@
 package org.coldis.library.persistence.repository;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.metamodel.mapping.BasicValuedModelPart;
@@ -26,7 +29,7 @@ import jakarta.persistence.metamodel.SingularAttribute;
  * attribute mappings, for each attribute's bind type), so a Hibernate upgrade touches this class
  * only; the repository builds and runs the statement.
  *
- * <p>It relies on Hibernate's internal mapping model ({@code EntityPersister}, {@code ModelPart},
+ * <p>Written against Hibernate 6.6.x. It relies on Hibernate's internal mapping model ({@code EntityPersister}, {@code ModelPart},
  * {@code JdbcMapping}), which isn't a stable API: re-check it on each Hibernate upgrade. The tests of
  * single, {@code @EmbeddedId} and {@code @IdClass} ids, and of a converted value stored as JSONB,
  * guard it.
@@ -123,6 +126,22 @@ final class InsertMapping {
 	}
 
 	/**
+	 * Sorts attributes by name. The id parts are taken in this order, which doesn't depend on the JVM
+	 * or the metamodel's iteration order: the lock order of concurrent batches, across instances,
+	 * depends on it.
+	 *
+	 * @param  <A>        Attribute type.
+	 * @param  attributes Attributes.
+	 * @param  nameOf     Reads an attribute's name.
+	 * @return            The attributes, sorted by name.
+	 */
+	static <A> List<A> sortByName(
+			final Collection<A> attributes,
+			final Function<A, String> nameOf) {
+		return attributes.stream().sorted(Comparator.comparing(nameOf)).toList();
+	}
+
+	/**
 	 * Collects the id parts from the metamodel: a single basic id, the parts of an
 	 * {@code @EmbeddedId}, or the attributes of an {@code @IdClass}.
 	 *
@@ -134,7 +153,8 @@ final class InsertMapping {
 			final SingularAttribute<?, ?> idAttribute = this.entityType.getId(this.entityType.getIdType().getJavaType());
 			final ModelPart idPart = this.persister.findSubPart(idAttribute.getName(), null);
 			if (idAttribute.getPersistentAttributeType() == Attribute.PersistentAttributeType.EMBEDDED) {
-				for (final SingularAttribute<?, ?> partAttribute : ((ManagedType<?>) idAttribute.getType()).getSingularAttributes()) {
+				for (final SingularAttribute<?, ?> partAttribute : InsertMapping.sortByName(((ManagedType<?>) idAttribute.getType()).getSingularAttributes(),
+						Attribute::getName)) {
 					final String path = idAttribute.getName() + "." + partAttribute.getName();
 					parts.add(new IdPart(this.createInsertedAttribute(path, ((ModelPartContainer) idPart).findSubPart(partAttribute.getName(), null)),
 							partAttribute.getName()));
@@ -145,7 +165,7 @@ final class InsertMapping {
 			}
 		}
 		else {
-			for (final SingularAttribute<?, ?> idClassAttribute : this.entityType.getIdClassAttributes()) {
+			for (final SingularAttribute<?, ?> idClassAttribute : InsertMapping.sortByName(this.entityType.getIdClassAttributes(), Attribute::getName)) {
 				parts.add(new IdPart(this.createInsertedAttribute(idClassAttribute.getName(), this.persister.findSubPart(idClassAttribute.getName(), null)),
 						idClassAttribute.getName()));
 			}

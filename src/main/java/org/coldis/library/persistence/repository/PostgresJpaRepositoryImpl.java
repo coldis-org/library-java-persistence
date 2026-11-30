@@ -311,6 +311,25 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 	}
 
 	/**
+	 * Checks that every part of every id is present.
+	 *
+	 * @param <K>     Id type.
+	 * @param ids     Ids (none {@code null}).
+	 * @param idParts Id parts of the entity.
+	 */
+	static <K> void checkIdPartsPresent(
+			final Collection<K> ids,
+			final List<InsertMapping.IdPart> idParts) {
+		for (final K id : ids) {
+			for (final InsertMapping.IdPart idPart : idParts) {
+				if (idPart.readValue(id) == null) {
+					throw new IllegalArgumentException("insertIfMissing got an id with a missing part: " + idPart.attribute().path());
+				}
+			}
+		}
+	}
+
+	/**
 	 * Sorts ids without duplicates, so that concurrent batches lock rows in the same order: by their
 	 * id part values, compared part by part. A batch of more than one id needs comparable parts.
 	 *
@@ -349,7 +368,7 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 		// The statement text is built from metamodel names only; ids and values are bound parameters.
 		final String idColumns = idParts.stream().map(idPart -> idPart.attribute().path()).collect(Collectors.joining(", "));
 		final String columns = Stream
-				.concat(idParts.stream().map(idPart -> idPart.attribute().path()), values.stream().map(value -> value.getKey().path()))
+				.concat(idParts.stream().map(idPart -> idPart.attribute().path()), values.stream().map(attributeValue -> attributeValue.getKey().path()))
 				.collect(Collectors.joining(", "));
 		final String rows = IntStream.range(0, ids.size())
 				.mapToObj(rowIndex -> Stream.concat(IntStream.range(0, idParts.size()).mapToObj(idPartIndex -> ":id_" + rowIndex + "_" + idPartIndex),
@@ -392,8 +411,9 @@ public class PostgresJpaRepositoryImpl<T, I> extends SimpleJpaRepository<T, I> i
 			final InsertMapping mapping = this.getInsertMapping();
 			final List<Map.Entry<InsertMapping.InsertedAttribute, Object>> resolvedValues = values.entrySet().stream()
 					.sorted(Map.Entry.comparingByKey())
-					.map(value -> new AbstractMap.SimpleImmutableEntry<>(mapping.getValueAttribute(value.getKey()), value.getValue()))
+					.map(attributeValue -> new AbstractMap.SimpleImmutableEntry<>(mapping.getValueAttribute(attributeValue.getKey()), attributeValue.getValue()))
 					.collect(Collectors.toList());
+			PostgresJpaRepositoryImpl.checkIdPartsPresent(ids, mapping.getIdParts());
 			final List<I> pending = PostgresJpaRepositoryImpl.sortDistinctIds(ids, mapping.getIdParts());
 			final int batchSize = PostgresJpaRepositoryImpl.calculateInsertBatchSize(mapping.getIdParts().size(), resolvedValues.size());
 			int start = 0;

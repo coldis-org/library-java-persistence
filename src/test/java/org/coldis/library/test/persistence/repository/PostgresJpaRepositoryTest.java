@@ -87,6 +87,9 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 	@Autowired
 	private TestRenamedInsertEntityRepository renamedInsertRepository;
 
+	@Autowired
+	private TestFieldInsertEntityRepository fieldInsertRepository;
+
 	@PersistenceContext
 	private EntityManager entityManager;
 
@@ -429,7 +432,8 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 		final long start = System.currentTimeMillis();
 		final boolean secondResult = this.insertIfMissingInNewTransaction(code, Map.of("counter", 2L));
 		final long elapsed = System.currentTimeMillis() - start;
-		first.join();
+		first.join(TimeUnit.SECONDS.toMillis(30));
+		Assertions.assertFalse(first.isAlive(), "the first transaction should have finished");
 		Assertions.assertFalse(firstFailed.get(), "the first insert must not fail");
 		Assertions.assertTrue(firstResult.get(), "the first transaction inserts the row");
 		Assertions.assertFalse(secondResult, "the second transaction finds the row and does nothing");
@@ -495,7 +499,10 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 		start.countDown();
 		for (final Thread thread : threads) {
 			thread.join(TimeUnit.SECONDS.toMillis(30));
+			Assertions.assertFalse(thread.isAlive(), "each batch should have finished");
 		}
+		// The sort itself is unit-tested (testSortDistinctIds); this test fails with PostgreSQL's
+		// deadlock error when the sort is removed.
 		Assertions.assertFalse(failed.get(), "neither batch may fail (a deadlock would abort one)");
 		Assertions.assertEquals(400, inserted.get(), "every distinct id is inserted exactly once across both batches");
 	}
@@ -517,6 +524,16 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 				this.embeddedIdInsertRepository.insertAllIfMissing(
 						List.of(key, new TestCompositeInsertKey(2, key.getRecipient()), new TestCompositeInsertKey(3, key.getRecipient())), Map.of()),
 				"a batch of composite ids inserts the missing ones");
+
+		// A field-access key without getters: its parts are read from the fields.
+		final String fieldRecipient = PostgresJpaRepositoryTest.createUniqueKey("recipient");
+		Assertions.assertTrue(this.fieldInsertRepository.insertIfMissing(new TestFieldInsertKey(2, fieldRecipient), Map.of("count", 4L)));
+		Assertions.assertEquals(4L, this.fieldInsertRepository.findById(new TestFieldInsertKey(2, fieldRecipient)).orElseThrow().getCount(),
+				"the row is found under the key's field values");
+		Assertions.assertEquals(2, this.fieldInsertRepository.insertAllIfMissing(
+				List.of(new TestFieldInsertKey(3, fieldRecipient), new TestFieldInsertKey(2, fieldRecipient), new TestFieldInsertKey(1, fieldRecipient)), Map.of("count", 5L)),
+				"a batch of field-access keys is sorted by their parts and inserts the missing ones");
+		Assertions.assertEquals(5L, this.fieldInsertRepository.findById(new TestFieldInsertKey(1, fieldRecipient)).orElseThrow().getCount());
 	}
 
 	@Test
@@ -553,6 +570,10 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 				.findCause(Assertions.assertThrows(Throwable.class, () -> this.insertRepository.insertIfMissing(code, nullName)), IllegalArgumentException.class);
 		Assertions.assertNotNull(nullNameFailure, "a null value name is rejected");
 		Assertions.assertTrue(nullNameFailure.getMessage().contains("null names"), nullNameFailure.getMessage());
+		final IllegalArgumentException missingPartFailure = PostgresJpaRepositoryTest.findCause(Assertions.assertThrows(Throwable.class,
+				() -> this.compositeInsertRepository.insertIfMissing(new TestCompositeInsertKey(1, null))), IllegalArgumentException.class);
+		Assertions.assertNotNull(missingPartFailure, "an id with a missing part is rejected");
+		Assertions.assertTrue(missingPartFailure.getMessage().contains("missing part"), missingPartFailure.getMessage());
 	}
 
 	@Test
@@ -617,7 +638,8 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 			}
 			start.countDown();
 			for (final Thread thread : threads) {
-				thread.join();
+				thread.join(TimeUnit.SECONDS.toMillis(30));
+				Assertions.assertFalse(thread.isAlive(), "each transaction should have finished");
 			}
 			Assertions.assertFalse(failed.get(), "neither transaction may fail (insertFirst=" + insertFirst + ")");
 			Assertions.assertEquals(2, counters.size());

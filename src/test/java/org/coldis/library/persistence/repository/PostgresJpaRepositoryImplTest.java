@@ -17,7 +17,9 @@ public class PostgresJpaRepositoryImplTest {
 		Assertions.assertEquals(512, PostgresJpaRepositoryImpl.calculateInsertBatchSize(1, 5), "a single id uses full batches");
 		Assertions.assertEquals(256, PostgresJpaRepositoryImpl.calculateInsertBatchSize(100, 0), "wide ids are bounded by the bind parameters (327, cut to 256)");
 		Assertions.assertEquals(256, PostgresJpaRepositoryImpl.calculateInsertBatchSize(1, 100), "values count once per row (324 rows, cut to 256)");
-		Assertions.assertTrue((256 * (1 + 100)) <= 32767, "the wide-value batch stays under the bind parameter limit");
+		Assertions.assertTrue((PostgresJpaRepositoryImpl.calculateInsertBatchSize(1, 100) * (1 + 100)) <= 32767,
+				"the wide-value batch stays under the bind parameter limit");
+		Assertions.assertTrue((PostgresJpaRepositoryImpl.calculateInsertBatchSize(100, 0) * 100) <= 32767, "the wide-id batch stays under the limit");
 		Assertions.assertEquals(1, PostgresJpaRepositoryImpl.calculateInsertBatchSize(100, 20000), "ids and values wider than the limit still insert one row");
 		Assertions.assertEquals(1, PostgresJpaRepositoryImpl.calculateInsertBatchSize(40000, 0), "ids wider than the limit still insert one row");
 	}
@@ -88,6 +90,21 @@ public class PostgresJpaRepositoryImplTest {
 		final RenamedId secondKindA = new RenamedId(2, "a");
 		Assertions.assertEquals(List.of(firstKindA, firstKindB, secondKindA),
 				PostgresJpaRepositoryImpl.sortDistinctIds(List.of(secondKindA, firstKindB, firstKindA, secondKindA), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
+	}
+
+	@Test
+	@DisplayName("id parts are taken in name order, whatever order the metamodel returns them in")
+	public void testSortByName() {
+		Assertions.assertEquals(List.of("kind", "party", "recipient"), InsertMapping.sortByName(List.of("recipient", "kind", "party"), name -> name));
+	}
+
+	@Test
+	@DisplayName("an id with a missing part is rejected, naming the part")
+	public void testCheckIdPartsPresent() {
+		final IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+				() -> PostgresJpaRepositoryImpl.checkIdPartsPresent(List.of(new RenamedId(1, "a"), new RenamedId(2, null)), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
+		Assertions.assertTrue(failure.getMessage().contains("missing part") && failure.getMessage().contains("recipient"), failure.getMessage());
+		Assertions.assertDoesNotThrow(() -> PostgresJpaRepositoryImpl.checkIdPartsPresent(List.of(new RenamedId(1, "a")), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
 	}
 
 	@Test
