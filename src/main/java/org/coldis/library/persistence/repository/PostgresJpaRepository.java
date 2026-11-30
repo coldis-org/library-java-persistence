@@ -2,6 +2,8 @@ package org.coldis.library.persistence.repository;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Collection;
+import java.util.Map;
 import java.util.Optional;
 
 import org.coldis.library.helper.DateTimeHelper;
@@ -238,8 +240,7 @@ public interface PostgresJpaRepository<T, I> extends JpaRepository<T, I> {
 	 *
 	 * <p>The {@code idempotentInsert} MUST be an {@code INSERT … ON CONFLICT DO NOTHING} so it never
 	 * throws — a throwing insert would abort the transaction on the create race and make the re-read
-	 * impossible on Postgres. The insert stays with the caller because a generic {@code ON CONFLICT}
-	 * cannot be built without entity-specific column knowledge.
+	 * impossible on Postgres. For a generic one, see {@link #findByIdForUpdateOrInsert(Object, Map, boolean)}.
 	 *
 	 * @param  id              Identifier.
 	 * @param  idempotentInsert Idempotent ({@code ON CONFLICT DO NOTHING}) insert for {@code id}.
@@ -271,6 +272,101 @@ public interface PostgresJpaRepository<T, I> extends JpaRepository<T, I> {
 			throw new IllegalStateException("Row absent after idempotent insert for id: " + id);
 		}
 		return entity;
+	}
+
+	/**
+	 * Inserts a row with the given id and attribute values unless a row with that id exists
+	 * ({@code INSERT … ON CONFLICT (<id>) DO NOTHING}), and never throws on that conflict. A
+	 * concurrent transaction inserting the same id makes this statement wait for it, then do nothing;
+	 * a conflict on another unique constraint still fails.
+	 *
+	 * <p>Prefer {@link #findByIdForUpdateOrInsert(Object, Map, boolean)}, the default entry point: it
+	 * inserts if missing and returns the row locked, ready to fill and save.
+	 *
+	 * <p>Only the id and the given values are written. Nothing runs on the insert: no lifecycle
+	 * callback, entity listener, value generator, history (a {@code @HistoricalEntity}'s history is
+	 * written only by the follow-up save) or bean validation, and the entity isn't
+	 * attached to the persistence context. Any other column is left to its database default, so a
+	 * {@code NOT NULL} column without one fails loudly at the database. When the entity has history,
+	 * listeners or validation, a bare insert must be followed by a locked save (insert-if-missing,
+	 * lock with {@link #findByIdForUpdateWait(Object)}, fill, save): the save runs every hook, as an
+	 * update. Timestamps and history are written only by that save, and only when it changes the row,
+	 * so pass {@code createdAt}/{@code updatedAt} among the values, or always save. The values get no
+	 * bean validation either: they must already be valid, or go through the locked save before the
+	 * transaction commits; rules that must hold on every write path belong in database constraints.
+	 *
+	 * <p>The keys of {@code values} are entity attribute names (embedded parts as
+	 * {@code embedded.part}), checked against the JPA metamodel; a {@code null} name, an unknown name,
+	 * an id part, a collection or an association is rejected with {@link IllegalArgumentException}
+	 * naming it. Each
+	 * value is bound with its attribute's Hibernate type, so its {@code AttributeConverter} applies.
+	 * The statement text is built from metamodel names only, never from the caller's text.
+	 *
+	 * <p>Joins the caller's transaction (or runs in its own when there is none).
+	 *
+	 * @param  id     Id of the row (single, {@code @IdClass} or {@code @EmbeddedId}).
+	 * @param  values Attribute values to write with it, by attribute name (may be empty).
+	 * @return        Whether this call inserted the row ({@code false} if it already existed).
+	 */
+	boolean insertIfMissing(I id, Map<String, Object> values);
+
+	/**
+	 * Inserts a row with only the given id unless it exists; see {@link #insertIfMissing(Object, Map)}.
+	 *
+	 * @param  id Id of the row.
+	 * @return    Whether this call inserted the row.
+	 */
+	default boolean insertIfMissing(
+			final I id) {
+		return this.insertIfMissing(id, Map.of());
+	}
+
+	/**
+	 * Batch form of {@link #insertIfMissing(Object, Map)}: inserts a row for every id that has none
+	 * yet, each with the same values, and leaves existing rows untouched. The ids are de-duplicated
+	 * and sorted by their id part values, compared part by part, so that concurrent batches take
+	 * their row locks in the same order; a batch of more than one id whose parts aren't comparable is
+	 * rejected with {@link IllegalArgumentException}, and so is an id with a missing part. Rows are
+	 * written in multi-row statements of bounded, power-of-two sizes. As with
+	 * {@link #insertIfMissing(Object, Map)}, nothing runs on the insert: no history (a
+	 * {@code @HistoricalEntity}'s history is written only by the follow-up save), listener or
+	 * validation.
+	 *
+	 * @param  ids    Ids of the rows.
+	 * @param  values Attribute values written with every id (may be empty).
+	 * @return        How many rows this call inserted (0 for no ids).
+	 */
+	int insertAllIfMissing(Collection<I> ids, Map<String, Object> values);
+
+	/**
+	 * Find-or-create under the row lock, race-safe: inserts the row with the given values if missing
+	 * ({@link #insertIfMissing(Object, Map)}), then locks it with
+	 * {@link #findByIdForUpdateWait(Object)}. Same strategies as
+	 * {@link #findByIdForUpdateOrCreate(Object, Runnable, boolean)}.
+	 *
+	 * @param  id          Identifier.
+	 * @param  values      Attribute values for a missing row (may be empty).
+	 * @param  insertFirst Strategy: {@code false} finds first, {@code true} inserts first.
+	 * @return             The existing or freshly created, locked entity.
+	 */
+	default T findByIdForUpdateOrInsert(
+			final I id,
+			final Map<String, Object> values,
+			final boolean insertFirst) {
+		return this.findByIdForUpdateOrCreate(id, () -> this.insertIfMissing(id, values), insertFirst);
+	}
+
+	/**
+	 * Optimistic (find first) shorthand for {@link #findByIdForUpdateOrInsert(Object, Map, boolean)}.
+	 *
+	 * @param  id     Identifier.
+	 * @param  values Attribute values for a missing row (may be empty).
+	 * @return        The existing or freshly created, locked entity.
+	 */
+	default T findByIdForUpdateOrInsert(
+			final I id,
+			final Map<String, Object> values) {
+		return this.findByIdForUpdateOrInsert(id, values, false);
 	}
 
 }
