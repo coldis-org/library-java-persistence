@@ -30,23 +30,73 @@ public class PostgresJpaRepositoryImplTest {
 		Assertions.assertEquals(256, PostgresJpaRepositoryImpl.calculateChunkSize(1201, 256));
 	}
 
+	/**
+	 * Id with properties named differently from its fields, no {@code toString} and not comparable.
+	 */
+	public static final class RenamedId {
+
+		/** Kind. */
+		private final Integer kindCode;
+
+		/** Recipient. */
+		private final Object recipientValue;
+
+		/**
+		 * Constructor.
+		 *
+		 * @param kind      Kind.
+		 * @param recipient Recipient.
+		 */
+		public RenamedId(final Integer kind, final Object recipient) {
+			this.kindCode = kind;
+			this.recipientValue = recipient;
+		}
+
+		/**
+		 * Gets the kind.
+		 *
+		 * @return The kind.
+		 */
+		public Integer getKind() {
+			return this.kindCode;
+		}
+
+		/**
+		 * Gets the recipient.
+		 *
+		 * @return The recipient.
+		 */
+		public Object getRecipient() {
+			return this.recipientValue;
+		}
+
+	}
+
+	/** Id parts of {@link RenamedId}. */
+	private static final List<InsertMapping.IdPart> RENAMED_ID_PARTS = List.of(new InsertMapping.IdPart(new InsertMapping.InsertedAttribute("kind", null), "kind"),
+			new InsertMapping.IdPart(new InsertMapping.InsertedAttribute("recipient", null), "recipient"));
+
 	@Test
-	@DisplayName("ids are de-duplicated and sorted: naturally when comparable, otherwise by their text")
+	@DisplayName("ids are de-duplicated and sorted by their parts, read through the getters")
 	public void testSortDistinctIds() {
-		Assertions.assertEquals(List.of(1L, 2L, 3L), PostgresJpaRepositoryImpl.sortDistinctIds(List.of(3L, 1L, 2L, 3L)));
-		final Object first = new Object() {
-			@Override
-			public String toString() {
-				return "a";
-			}
-		};
-		final Object second = new Object() {
-			@Override
-			public String toString() {
-				return "b";
-			}
-		};
-		Assertions.assertEquals(List.of(first, second), PostgresJpaRepositoryImpl.sortDistinctIds(List.of(second, first, second)));
+		Assertions.assertEquals(List.of(1L, 2L, 3L),
+				PostgresJpaRepositoryImpl.sortDistinctIds(List.of(3L, 1L, 2L, 3L), List.of(new InsertMapping.IdPart(new InsertMapping.InsertedAttribute("id", null), null))));
+		final RenamedId firstKindB = new RenamedId(1, "b");
+		final RenamedId firstKindA = new RenamedId(1, "a");
+		final RenamedId secondKindA = new RenamedId(2, "a");
+		Assertions.assertEquals(List.of(firstKindA, firstKindB, secondKindA),
+				PostgresJpaRepositoryImpl.sortDistinctIds(List.of(secondKindA, firstKindB, firstKindA, secondKindA), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
+	}
+
+	@Test
+	@DisplayName("a batch of ids whose parts aren't comparable is rejected; a single such id isn't sorted")
+	public void testSortDistinctIdsRejectsNonComparableParts() {
+		final RenamedId first = new RenamedId(1, new Object());
+		final RenamedId second = new RenamedId(1, new Object());
+		final IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+				() -> PostgresJpaRepositoryImpl.sortDistinctIds(List.of(first, second), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
+		Assertions.assertTrue(failure.getMessage().contains("recipient"), failure.getMessage());
+		Assertions.assertEquals(List.of(first), PostgresJpaRepositoryImpl.sortDistinctIds(List.of(first), PostgresJpaRepositoryImplTest.RENAMED_ID_PARTS));
 	}
 
 }

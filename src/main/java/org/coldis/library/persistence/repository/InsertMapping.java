@@ -11,6 +11,7 @@ import org.hibernate.metamodel.mapping.ModelPart;
 import org.hibernate.metamodel.mapping.ModelPartContainer;
 import org.hibernate.persister.entity.EntityPersister;
 import org.hibernate.query.BindableType;
+import org.springframework.beans.BeanWrapper;
 import org.springframework.beans.PropertyAccessorFactory;
 
 import jakarta.persistence.EntityManager;
@@ -45,22 +46,27 @@ final class InsertMapping {
 	 * A part of the id.
 	 *
 	 * @param attribute    The written attribute.
-	 * @param propertyName Name of the property of the id object holding the part's value, or
-	 *                         {@code null} when the id object is the value (a single basic id).
+	 * @param propertyName Name of the id object's property holding the part's value (the attribute
+	 *                         name, as JPA requires of id classes and embedded ids), or {@code null}
+	 *                         when the id object is the value (a single basic id).
 	 */
 	record IdPart(
 			InsertedAttribute attribute,
 			String propertyName) {
 
 		/**
-		 * Reads the part's value from an id.
+		 * Reads the part's value from an id: through its getter when it has one (property access),
+		 * otherwise through the field of that name (field access).
 		 *
 		 * @param  id Id.
 		 * @return    The part's value.
 		 */
 		Object readValue(
 				final Object id) {
-			return (this.propertyName == null ? id : PropertyAccessorFactory.forDirectFieldAccess(id).getPropertyValue(this.propertyName));
+			final BeanWrapper idBean = (this.propertyName == null ? null : PropertyAccessorFactory.forBeanPropertyAccess(id));
+			return (idBean == null ? id
+					: (idBean.isReadableProperty(this.propertyName) ? idBean.getPropertyValue(this.propertyName)
+							: PropertyAccessorFactory.forDirectFieldAccess(id).getPropertyValue(this.propertyName)));
 		}
 
 	}
@@ -165,6 +171,8 @@ final class InsertMapping {
 		ModelPartContainer mappedPart = this.persister;
 		ModelPart part = null;
 		boolean isIdPart = false;
+		// The written path is rebuilt from the names the metamodel returns, never from the caller's key.
+		final List<String> canonicalSegments = new ArrayList<>();
 		final String[] segments = path.split("\\.", -1);
 		for (int index = 0; index < segments.length; index++) {
 			final String segment = segments[index];
@@ -182,7 +190,8 @@ final class InsertMapping {
 			}
 			isIdPart = isIdPart || ((attribute instanceof final SingularAttribute<?, ?> singularAttribute) && singularAttribute.isId())
 					|| (isFirst && this.idParts.stream().anyMatch(idPart -> idPart.attribute().path().equals(segment)));
-			part = mappedPart.findSubPart(segment, null);
+			canonicalSegments.add(attribute.getName());
+			part = mappedPart.findSubPart(attribute.getName(), null);
 			final boolean isLast = (index == (segments.length - 1));
 			if (attribute.getPersistentAttributeType() == Attribute.PersistentAttributeType.EMBEDDED) {
 				if (isLast) {
@@ -199,7 +208,7 @@ final class InsertMapping {
 		if (isIdPart) {
 			throw new IllegalArgumentException("insertIfMissing takes the id as its own argument, not as a value: " + this.entityName + "." + path);
 		}
-		return this.createInsertedAttribute(path, part);
+		return this.createInsertedAttribute(String.join(".", canonicalSegments), part);
 	}
 
 	/**

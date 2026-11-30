@@ -84,6 +84,9 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 	@Autowired
 	private TestEmbeddedIdInsertEntityRepository embeddedIdInsertRepository;
 
+	@Autowired
+	private TestRenamedInsertEntityRepository renamedInsertRepository;
+
 	@PersistenceContext
 	private EntityManager entityManager;
 
@@ -435,7 +438,7 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 	}
 
 	@Test
-	@DisplayName("insertAllIfMissing inserts only the missing ids, de-duplicated, in power-of-two chunks, and nothing for no ids")
+	@DisplayName("insertAllIfMissing inserts only the missing ids, de-duplicated, and nothing for no ids (the chunk split itself is unit-tested)")
 	public void testInsertAllIfMissing() {
 		final String prefix = PostgresJpaRepositoryTest.createUniqueKey("insert-all");
 		this.insertIfMissingInNewTransaction(prefix + "-existing", Map.of("counter", 5L));
@@ -447,7 +450,8 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 		codes.add(String.format("%s-%04d", prefix, 7));
 		Assertions.assertEquals(1200, this.insertRepository.insertAllIfMissing(codes, Map.of("counter", 1L)), "only the missing, distinct ids count");
 		Assertions.assertEquals(5L, this.findInsertEntity(prefix + "-existing").getCounter(), "the existing row keeps its values");
-		// Chunks of 512, 512, 128, 32 and 16 rows: the rows on each side of the chunk boundaries are there.
+		// 1,201 distinct ids, sorted (the existing one last): chunks of 512, 512, 128, 32, 16 and 1 rows.
+		// The rows on each side of the chunk boundaries are there.
 		for (final int index : new int[] { 0, 511, 512, 1023, 1024, 1151, 1152, 1183, 1184, 1199 }) {
 			Assertions.assertEquals(1L, this.findInsertEntity(String.format("%s-%04d", prefix, index)).getCounter(), "row " + index);
 		}
@@ -507,6 +511,19 @@ public class PostgresJpaRepositoryTest extends SpringTestHelper {
 				this.embeddedIdInsertRepository.insertAllIfMissing(
 						List.of(key, new TestCompositeInsertKey(2, key.getRecipient()), new TestCompositeInsertKey(3, key.getRecipient())), Map.of()),
 				"a batch of composite ids inserts the missing ones");
+	}
+
+	@Test
+	@DisplayName("ids are read through their getters and batches sorted by their parts, for a key with renamed fields, no toString and not comparable")
+	public void testInsertIfMissingRenamedKey() {
+		final String recipient = PostgresJpaRepositoryTest.createUniqueKey("recipient");
+		Assertions.assertTrue(this.renamedInsertRepository.insertIfMissing(new TestRenamedInsertKey(2, recipient), Map.of("count", 1L)));
+		Assertions.assertEquals(1L, this.renamedInsertRepository.findById(new TestRenamedInsertKey(2, recipient)).orElseThrow().getCount());
+		Assertions.assertEquals(2, this.renamedInsertRepository.insertAllIfMissing(
+				List.of(new TestRenamedInsertKey(3, recipient), new TestRenamedInsertKey(2, recipient), new TestRenamedInsertKey(1, recipient)), Map.of("count", 2L)),
+				"the missing keys are inserted, sorted by their parts");
+		Assertions.assertEquals(2L, this.renamedInsertRepository.findById(new TestRenamedInsertKey(1, recipient)).orElseThrow().getCount());
+		Assertions.assertEquals(1L, this.renamedInsertRepository.findById(new TestRenamedInsertKey(2, recipient)).orElseThrow().getCount());
 	}
 
 	@Test

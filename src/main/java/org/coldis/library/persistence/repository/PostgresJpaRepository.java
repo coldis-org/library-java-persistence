@@ -280,13 +280,17 @@ public interface PostgresJpaRepository<T, I> extends JpaRepository<T, I> {
 	 * concurrent transaction inserting the same id makes this statement wait for it, then do nothing;
 	 * a conflict on another unique constraint still fails.
 	 *
+	 * <p>Prefer {@link #findByIdForUpdateOrInsert(Object, Map, boolean)}, the default entry point: it
+	 * inserts if missing and returns the row locked, ready to fill and save.
+	 *
 	 * <p>Only the id and the given values are written. Nothing runs on the insert: no lifecycle
-	 * callback, entity listener, value generator or bean validation, and the entity isn't attached to
-	 * the persistence context. Any other column is left to its database default, so a {@code NOT
-	 * NULL} column without one fails loudly at the database. The intended pattern is
-	 * insert-if-missing, then lock ({@link #findByIdForUpdateWait(Object)}), fill and save: the save
-	 * runs every hook, as an update. {@link #findByIdForUpdateOrInsert(Object, Map, boolean)} does
-	 * the first two steps.
+	 * callback, entity listener, value generator, history or bean validation, and the entity isn't
+	 * attached to the persistence context. Any other column is left to its database default, so a
+	 * {@code NOT NULL} column without one fails loudly at the database. When the entity has history,
+	 * listeners or validation, a bare insert must be followed by a locked save (insert-if-missing,
+	 * lock with {@link #findByIdForUpdateWait(Object)}, fill, save): the save runs every hook, as an
+	 * update. Timestamps and history are written only by that save, and only when it changes the row,
+	 * so pass {@code createdAt}/{@code updatedAt} among the values, or always save.
 	 *
 	 * <p>The keys of {@code values} are entity attribute names (embedded parts as
 	 * {@code embedded.part}), checked against the JPA metamodel; an unknown name, an id part, a
@@ -316,9 +320,10 @@ public interface PostgresJpaRepository<T, I> extends JpaRepository<T, I> {
 	/**
 	 * Batch form of {@link #insertIfMissing(Object, Map)}: inserts a row for every id that has none
 	 * yet, each with the same values, and leaves existing rows untouched. The ids are de-duplicated
-	 * and sorted (in their natural order when comparable, otherwise by {@code String.valueOf}, so give
-	 * composite ids a stable {@code toString}) so that concurrent batches take their row locks in the
-	 * same order. Rows are written in multi-row statements of bounded, power-of-two sizes.
+	 * and sorted by their id part values, compared part by part, so that concurrent batches take
+	 * their row locks in the same order; a batch of more than one id whose parts aren't comparable is
+	 * rejected with {@link IllegalArgumentException}. Rows are written in multi-row statements of
+	 * bounded, power-of-two sizes.
 	 *
 	 * @param  ids    Ids of the rows.
 	 * @param  values Attribute values written with every id (may be empty).
